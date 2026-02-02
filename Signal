@@ -1,0 +1,135 @@
+CREATE TABLE artists (
+  id CHAR(36) PRIMARY KEY,
+  artist_name VARCHAR(255) NOT NULL UNIQUE,
+  stripe_customer_id VARCHAR(255),
+  stripe_connect_id VARCHAR(255),
+  created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP
+);
+CREATE TABLE cycles (
+  id CHAR(36) PRIMARY KEY,
+  start_date TIMESTAMP NOT NULL,
+  end_date TIMESTAMP NOT NULL,
+  active BOOLEAN NOT NULL DEFAULT FALSE,
+  created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+  CHECK (end_date > start_date)
+);
+CREATE UNIQUE INDEX one_active_cycle
+ON cycles (active)
+WHERE active = TRUE;
+CREATE TABLE tracks (
+  id CHAR(36) PRIMARY KEY,
+  artist_id CHAR(36) NOT NULL,
+  cycle_id CHAR(36) NOT NULL,
+  title VARCHAR(255) NOT NULL,
+  audio_url TEXT NOT NULL,
+  created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+  FOREIGN KEY (artist_id) REFERENCES artists(id),
+  FOREIGN KEY (cycle_id) REFERENCES cycles(id)
+);
+CREATE TRIGGER max_six_tracks
+BEFORE INSERT ON tracks
+FOR EACH ROW
+BEGIN
+  IF (
+    SELECT COUNT(*)
+    FROM tracks
+    WHERE artist_id = NEW.artist_id
+      AND cycle_id = NEW.cycle_id
+  ) >= 6 THEN
+    SIGNAL SQLSTATE '45000'
+    SET MESSAGE_TEXT = 'Track limit reached for this cycle';
+  END IF;
+END;
+CREATE TABLE selections (
+  id CHAR(36) PRIMARY KEY,
+  selector_artist_id CHAR(36) NOT NULL,
+  selected_artist_id CHAR(36) NOT NULL,
+  selected_track_id CHAR(36) NOT NULL,
+  cycle_id CHAR(36) NOT NULL,
+  amount INT NOT NULL DEFAULT 1,
+  created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+
+  FOREIGN KEY (selector_artist_id) REFERENCES artists(id),
+  FOREIGN KEY (selected_artist_id) REFERENCES artists(id),
+  FOREIGN KEY (selected_track_id) REFERENCES tracks(id),
+  FOREIGN KEY (cycle_id) REFERENCES cycles(id),
+
+  CHECK (amount = 1),
+  CHECK (selector_artist_id <> selected_artist_id)
+);
+CREATE UNIQUE INDEX one_target_per_cycle
+ON selections (selector_artist_id, selected_artist_id, cycle_id);
+CREATE TRIGGER max_three_selections
+BEFORE INSERT ON selections
+FOR EACH ROW
+BEGIN
+  IF (
+    SELECT COUNT(*)
+    FROM selections
+    WHERE selector_artist_id = NEW.selector_artist_id
+      AND cycle_id = NEW.cycle_id
+  ) >= 3 THEN
+    SIGNAL SQLSTATE '45000'
+    SET MESSAGE_TEXT = 'Selection limit reached';
+  END IF;
+END;
+CREATE TRIGGER prevent_late_selection
+BEFORE INSERT ON selections
+FOR EACH ROW
+BEGIN
+  IF NOT EXISTS (
+    SELECT 1 FROM cycles
+    WHERE id = NEW.cycle_id
+      AND active = TRUE
+  ) THEN
+    SIGNAL SQLSTATE '45000'
+    SET MESSAGE_TEXT = 'Cycle is closed';
+  END IF;
+END;
+CREATE TABLE payout_snapshots (
+  id CHAR(36) PRIMARY KEY,
+  cycle_id CHAR(36) NOT NULL,
+  artist_id CHAR(36) NOT NULL,
+  amount INT NOT NULL CHECK (amount >= 0),
+  created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+
+  UNIQUE (cycle_id, artist_id),
+  FOREIGN KEY (cycle_id) REFERENCES cycles(id),
+  FOREIGN KEY (artist_id) REFERENCES artists(id)
+);
+INSERT INTO payout_snapshots (id, cycle_id, artist_id, amount)
+SELECT
+  UUID(),
+  cycle_id,
+  selected_artist_id,
+  SUM(amount)
+FROM selections
+WHERE cycle_id = :cycle_id
+GROUP BY cycle_id, selected_artist_id;
+UPDATE cycles
+SET active = FALSE
+WHERE id = :cycle_id;
+CREATE TABLE payouts (
+  id CHAR(36) PRIMARY KEY,
+  cycle_id CHAR(36) NOT NULL,
+  artist_id CHAR(36) NOT NULL,
+  amount INT NOT NULL,
+  stripe_transfer_id VARCHAR(255) UNIQUE,
+  paid_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
+  UNIQUE (cycle_id, artist_id)
+);
+CREATE VIEW payout_queue AS
+SELECT
+  ps.cycle_id,
+  ps.artist_id,
+  a.artist_name,
+  a.stripe_connect_id,
+  ps.amount
+FROM payout_snapshots ps
+JOIN artists a ON a.id = ps.artist_id
+LEFT JOIN payouts p
+  ON p.cycle_id = ps.cycle_id
+ AND p.artist_id = ps.artist_id
+WHERE ps.amount > 0
+  AND a.stripe_connect_id IS NOT NULL
+  AND p.id IS NULL;
